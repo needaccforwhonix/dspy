@@ -32,7 +32,7 @@ def token_rates(monkeypatch):
 
 
 def test_tool_result_media_follows_route_policy():
-    lm = dspy.LM("openai/gpt-4o", engine="lm15")
+    lm = dspy.LM("openai/gpt-4o", engine="lm15", model_type="chat")
     claude = dspy.LM("anthropic/claude-sonnet-4-5", engine="lm15")
     # Media inside tool results follows each route's lm15 policy, not the Chat/Responses split.
     assert lm.supported_tool_result_media == set()
@@ -125,6 +125,52 @@ def test_missing_flags_inherit_but_false_and_prices_do_not(monkeypatch):
     assert "input_cost_per_token" not in info
     info["supports_reasoning"] = True
     assert metadata.model_info("openai-chat", "test")["supports_reasoning"] is False
+
+
+@pytest.mark.parametrize("prefix,target", [("", "gpt-7-test"), ("openai/", "gpt-7-test"),
+                                          ("openai/", "openai/gpt-7-test")])
+def test_pointer_aliases_supply_capabilities_and_prices(monkeypatch, prefix, target):
+    catalog = {
+        prefix + "test-latest": {"alias_of": target},
+        target: {"litellm_provider": "openai", "supports_function_calling": True,
+                 "supports_response_schema": False, "input_cost_per_token": 2e-6,
+                 "output_cost_per_token": 7e-6},
+        "fallback_generalizations": {"rules": [{
+            "pattern": "^gpt-7-test$", "model_info": {"supports_reasoning": True,
+                                                       "supports_response_schema": True},
+        }]},
+    }
+    monkeypatch.setattr(metadata, "_data", catalog)
+    lm = dspy.LM("openai:test-latest", engine="lm15")
+    assert lm.supports_function_calling
+    assert not lm.supports_response_schema
+    assert lm.supports_reasoning  # Rules match the target, not the alias spelling.
+    assert metadata.model_info("openai-chat", "gpt-7-test")["supports_reasoning"]
+    cost, _ = estimate_cost(answer("test-latest", input_tokens=3, output_tokens=5),
+                            provider="openai-chat", requested_model="test-latest")
+    assert cost == pytest.approx(41e-6)
+    assert metadata.model_info("gateway", "test-latest", namespaces=("openai",))["supports_function_calling"]
+    assert metadata.model_info("gateway", "test-latest", namespaces=()) == {}
+    assert metadata.model_info("azure", "test-latest") == {}
+    info = metadata.model_info("openai-chat", "test-latest")
+    info["supports_function_calling"] = False
+    assert metadata.model_info("openai-chat", "test-latest")["supports_function_calling"]
+    assert catalog[prefix + "test-latest"] == {"alias_of": target}
+
+
+@pytest.mark.parametrize("pointer", [
+    {"alias_of": "missing"}, {"alias_of": "openai/test-latest"},
+    {"alias_of": "another-alias"}, {"alias_of": []},
+    {"alias_of": "fallback_generalizations"},
+    {"alias_of": "target", "supports_function_calling": True},
+])
+def test_invalid_pointer_aliases_do_not_supply_metadata(monkeypatch, pointer):
+    monkeypatch.setattr(metadata, "_data", {
+        "openai/test-latest": pointer, "another-alias": {"alias_of": "target"},
+        "target": {"litellm_provider": "openai", "supports_function_calling": True},
+        "fallback_generalizations": {"rules": []},
+    })
+    assert metadata.model_info("openai-chat", "test-latest") == {}
 
 
 def test_remote_first_once_and_fallback(monkeypatch):
@@ -354,7 +400,7 @@ async def test_canonical_usage_and_cost_through_provider_wire(monkeypatch, provi
                 "completion_tokens_details": {"reasoning_tokens": 10}}}
         inputs, outputs, cost = 100, 40 if provider == "xai" else 30, 520e-6 if provider == "xai" else 450e-6
     transport = native_transport(monkeypatch, [DualResponse(status=200, body=json.dumps(body).encode())])
-    lm = dspy.LM(f"{provider}/test", engine="lm15", api_key="fake", cache=True)
+    lm = dspy.LM(f"{provider}/test", engine="lm15", model_type="chat", api_key="fake", cache=True)
     with track_usage() as tracker:
         assert (await lm.acall("canonical usage") if asynchronous else lm("canonical usage")) == ["ok"]
         cold = lm.history[-1]
@@ -373,7 +419,7 @@ def test_pre_canonical_usage_cache_record_is_a_miss(monkeypatch):
     from tests.clients.test_lm_engine_execution import native_transport, wire
 
     transport = native_transport(monkeypatch, [wire("fresh")])
-    lm = dspy.LM("openai/gpt-4o-mini", engine="lm15", api_key="fake", cache=True)
+    lm = dspy.LM("openai/gpt-4o-mini", engine="lm15", model_type="chat", api_key="fake", cache=True)
     old = {"_dspy_format": "dspy-lm15-result-v1", "outputs": ["stale"], "usage": {}, "cost": 123,
            "response_model": "test", "responses": [{"model": "test", "message": {"role": "assistant", "parts": []},
            "usage": {"input_tokens": 10, "cache_read_tokens": 40, "output_tokens": 2}}]}
